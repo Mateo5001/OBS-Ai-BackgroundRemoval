@@ -2,9 +2,8 @@ name: Pull Request
 run-name: ${{ github.event.pull_request.title }} pull request run 🚀
 on:
   workflow_dispatch:
+  # No paths-ignore: 'Build for Windows' is a required check on main, so it must report on every PR.
   pull_request:
-    paths-ignore:
-      - '**.md'
     branches: [master, main]
     types: [ opened, synchronize, reopened ]
 permissions:
