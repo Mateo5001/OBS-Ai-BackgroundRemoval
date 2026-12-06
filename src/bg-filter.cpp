@@ -307,7 +307,8 @@ static void bgr_update(void *data, obs_data_t *settings)
 	f->capture_delay = (int)obs_data_get_int(settings, S_CAPTURE_DELAY);
 	{
 		std::lock_guard<std::mutex> lk(f->mtx);
-		f->want_config = (int)obs_data_get_int(settings, S_MODEL) * 2 + (int)obs_data_get_int(settings, S_DEVICE);
+		f->want_config =
+			(int)obs_data_get_int(settings, S_MODEL) * 2 + (int)obs_data_get_int(settings, S_DEVICE);
 	}
 	f->cv.notify_one();
 }
@@ -468,8 +469,8 @@ static void send_frame(bgr_filter *f, gs_texture_t *tex, uint32_t w, uint32_t h)
 	draw_texture(def, tex, w, h);
 	gs_texrender_end(f->small);
 
-	if (f->stage &&
-	    (gs_stagesurface_get_width(f->stage) != (uint32_t)iw || gs_stagesurface_get_height(f->stage) != (uint32_t)ih)) {
+	if (f->stage && (gs_stagesurface_get_width(f->stage) != (uint32_t)iw ||
+			 gs_stagesurface_get_height(f->stage) != (uint32_t)ih)) {
 		gs_stagesurface_destroy(f->stage);
 		f->stage = nullptr;
 	}

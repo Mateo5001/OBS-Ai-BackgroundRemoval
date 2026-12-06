@@ -80,7 +80,6 @@ Segmenter::Segmenter(const std::string &path, bool useGpu)
 	session_ = Ort::Session(ortEnv(), path.c_str(), opts);
 #endif
 
-
 	Ort::AllocatorWithDefaultOptions alloc;
 	for (size_t i = 0; i < session_.GetInputCount(); i++) {
 		inNames_.push_back(session_.GetInputNameAllocated(i, alloc).get());
@@ -152,8 +151,8 @@ void Segmenter::run(const uint8_t *bgra, uint32_t linesize, std::vector<float> &
 		else if (name.size() == 3 && name[0] == 'r' && name[2] == 'i') // r1i..r4i
 			ins.push_back(std::move(rec_[(size_t)(name[1] - '1')]));
 		else
-			ins.push_back(Ort::Value::CreateTensor<float>(mem, input_.data(), input_.size(), inShape_.data(),
-								      inShape_.size()));
+			ins.push_back(Ort::Value::CreateTensor<float>(mem, input_.data(), input_.size(),
+								      inShape_.data(), inShape_.size()));
 	}
 	for (const auto &name : outNames_)
 		outNames.push_back(name.c_str());
