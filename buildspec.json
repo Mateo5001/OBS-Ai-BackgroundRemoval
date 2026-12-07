@@ -38,7 +38,7 @@
                        },
     "name":  "obs-ai-bgremoval",
     "displayName":  "AI Background Removal",
-    "version":  "0.1.0",
+    "version":  "0.1.1",
     "author":  "Daniel Mateo Miranda Vasquez",
     "website":  "https://github.com/Mateo5001/OBS-Ai-BackgroundRemoval",
     "email":  "18474256+Mateo5001@users.noreply.github.com"
