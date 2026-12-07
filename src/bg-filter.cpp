@@ -4,10 +4,15 @@
 // Render thread: render source -> downscale on GPU to model size -> read back
 //                (tiny) -> hand to worker; upload latest mask; draw with mask.
 // Worker thread: run model, add objects that differ from a captured empty
-//                background (e.g. the chair), temporal smoothing, publish mask.
+//                background (e.g. the chair), temporal smoothing, publish mask
+//                together with the frame it belongs to.
+// Shader:        the mask is always slightly older than the frame on screen, so
+//                areas that moved since are corrected with the captured background.
+//                Edges are then refined at full resolution.
 
 #include <obs-module.h>
 #include <graphics/graphics.h>
+#include <graphics/vec2.h>
 #include <graphics/vec4.h>
 #include <util/platform.h>
 
@@ -16,12 +21,15 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "mask-ops.hpp"
 #include "segmenter.hpp"
 
 #define S_MODEL "model"
@@ -31,6 +39,8 @@
 #define S_SMOOTHING "smoothing"
 #define S_CAPTURE_DELAY "capture_delay"
 #define S_OBJECT_SENS "object_sensitivity"
+#define S_INSTANT "instant_correction"
+#define S_REFINE "refine_edges"
 
 enum { DEVICE_CPU = 0, DEVICE_GPU = 1 };
 enum { MODEL_FAST = 0, MODEL_QUALITY = 1 };
@@ -40,17 +50,27 @@ static const char *model_file(int model)
 	return model == MODEL_QUALITY ? "models/rvm_mobilenetv3_fp32.onnx" : "models/selfie_segmentation.onnx";
 }
 
+// Image handed from the worker to the render thread. w == 0 means "none".
+struct image_update {
+	std::vector<uint8_t> bgra;
+	uint32_t w = 0, h = 0;
+	bool dirty = false;
+};
+
 struct bgr_filter {
 	obs_source_t *source = nullptr;
 
 	// Graphics (render thread only)
 	gs_effect_t *effect = nullptr;
-	gs_eparam_t *p_image = nullptr, *p_mask = nullptr, *p_threshold = nullptr, *p_feather = nullptr;
-	gs_texrender_t *full = nullptr, *small = nullptr;
+	gs_eparam_t *p_image = nullptr, *p_mask = nullptr, *p_background = nullptr, *p_texel = nullptr;
+	gs_eparam_t *p_threshold = nullptr, *p_feather = nullptr, *p_object_sens = nullptr;
+	gs_eparam_t *p_has_background = nullptr, *p_refine = nullptr;
+	gs_texrender_t *full = nullptr, *small = nullptr, *combined = nullptr;
 	gs_stagesurf_t *stage = nullptr;
-	gs_texture_t *mask_tex = nullptr;
-	uint32_t mask_tex_w = 0, mask_tex_h = 0;
+	gs_texture_t *mask_tex = nullptr, *background_tex = nullptr;
 	float threshold = 0.5f, feather = 0.1f;
+	bool instant = true, refine = true;
+	uint64_t last_render = 0;
 
 	// Shared with worker
 	std::string ref_path; // saved empty-background capture
@@ -58,8 +78,8 @@ struct bgr_filter {
 	std::atomic<float> object_sens{0.12f};
 	std::atomic<int> want_config{-1}; // model * 2 + device
 	std::atomic<int> in_w{0}, in_h{0};
-	std::atomic<uint64_t> capture_deadline{0}; // os_gettime_ns, 0 = none
-	int capture_delay = 5;
+	std::atomic<uint64_t> capture_start{0}; // countdown start (os_gettime_ns), 0 = none
+	std::atomic<int> capture_delay{5};
 	bool capture_next = false;
 	bool clear_ref = false;
 
@@ -67,11 +87,11 @@ struct bgr_filter {
 	std::condition_variable cv;
 	bool stop = false;
 	bool has_frame = false;
-	std::vector<uint8_t> frame;
-	uint32_t frame_w = 0, frame_h = 0, frame_linesize = 0;
-	bool mask_dirty = false;
-	std::vector<uint8_t> mask;
-	uint32_t mask_w = 0, mask_h = 0;
+	std::vector<uint8_t> frame; // tightly packed BGRA
+	uint32_t frame_w = 0, frame_h = 0;
+	uint64_t frame_ts = 0;
+	image_update mask;       // rgb: source frame, a: mask
+	image_update background; // empty when there's no usable capture
 
 	std::thread worker;
 };
@@ -105,12 +125,13 @@ static std::unique_ptr<Segmenter> load_segmenter(int model, bool gpu)
 	}
 }
 
-// Empty-background capture, packed RGB at model input size.
+// Empty-background capture at model input size, tightly packed BGRA.
 struct reference {
-	std::vector<uint8_t> rgb;
+	std::vector<uint8_t> bgra;
 	uint32_t w = 0, h = 0;
 };
 
+// File format: width, height (uint32), then packed RGB.
 static void save_reference(const std::string &path, const reference &r)
 {
 	FILE *fp = os_fopen(path.c_str(), "wb");
@@ -118,9 +139,14 @@ static void save_reference(const std::string &path, const reference &r)
 		blog(LOG_WARNING, "[ai-bgremoval] could not save background to '%s'", path.c_str());
 		return;
 	}
+	const size_t n = (size_t)r.w * r.h;
+	std::vector<uint8_t> rgb(n * 3);
+	for (size_t i = 0; i < n; i++)
+		for (size_t c = 0; c < 3; c++)
+			rgb[i * 3 + c] = r.bgra[i * 4 + 2 - c];
 	fwrite(&r.w, sizeof(r.w), 1, fp);
 	fwrite(&r.h, sizeof(r.h), 1, fp);
-	fwrite(r.rgb.data(), 1, r.rgb.size(), fp);
+	fwrite(rgb.data(), 1, rgb.size(), fp);
 	fclose(fp);
 }
 
@@ -132,83 +158,49 @@ static void load_reference(const std::string &path, reference &r)
 	uint32_t w = 0, h = 0;
 	if (fread(&w, sizeof(w), 1, fp) == 1 && fread(&h, sizeof(h), 1, fp) == 1 && w > 0 && h > 0 && w <= 4096 &&
 	    h <= 4096) {
-		r.rgb.resize((size_t)w * h * 3);
-		if (fread(r.rgb.data(), 1, r.rgb.size(), fp) == r.rgb.size()) {
+		const size_t n = (size_t)w * h;
+		std::vector<uint8_t> rgb(n * 3);
+		if (fread(rgb.data(), 1, rgb.size(), fp) == rgb.size()) {
 			r.w = w;
 			r.h = h;
-		} else {
-			r.rgb.clear();
+			r.bgra.assign(n * 4, 255);
+			for (size_t i = 0; i < n; i++)
+				for (size_t c = 0; c < 3; c++)
+					r.bgra[i * 4 + 2 - c] = rgb[i * 3 + c];
 		}
 	}
 	fclose(fp);
 }
 
-static void capture_reference(const uint8_t *bgra, uint32_t ls, uint32_t w, uint32_t h, reference &r)
-{
-	r.w = w;
-	r.h = h;
-	r.rgb.resize((size_t)w * h * 3);
-	for (uint32_t y = 0; y < h; y++) {
-		for (uint32_t x = 0; x < w; x++) {
-			const uint8_t *p = bgra + (size_t)y * ls + (size_t)x * 4;
-			uint8_t *q = &r.rgb[((size_t)y * w + x) * 3];
-			q[0] = p[2];
-			q[1] = p[1];
-			q[2] = p[0];
-		}
+// Logs the average cost once per model load, so slow setups can be diagnosed.
+struct timing {
+	static constexpr int SAMPLES = 300;
+	int count = 0;
+	uint64_t inference = 0, total = 0;
+
+	void add(uint64_t inference_ns, uint64_t total_ns)
+	{
+		if (count >= SAMPLES)
+			return;
+		inference += inference_ns;
+		total += total_ns;
+		if (++count == SAMPLES)
+			blog(LOG_INFO, "[ai-bgremoval] average over %d frames: model %.1f ms, mask ready after %.1f ms",
+			     SAMPLES, (double)inference / SAMPLES / 1e6, (double)total / SAMPLES / 1e6);
 	}
-}
-
-static float smoothstepf(float e0, float e1, float x)
-{
-	const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
-	return t * t * (3.0f - 2.0f * t);
-}
-
-// Pixels that differ from the empty background are foreground: this is what
-// keeps the chair (or anything else that wasn't there) visible.
-static void object_mask(const uint8_t *bgra, uint32_t ls, const reference &r, float sens, std::vector<float> &diff,
-			std::vector<float> &tmp)
-{
-	const int w = (int)r.w, h = (int)r.h;
-	const size_t n = (size_t)w * h;
-	diff.resize(n);
-	tmp.resize(n);
-	for (int y = 0; y < h; y++) {
-		for (int x = 0; x < w; x++) {
-			const size_t i = (size_t)y * w + x;
-			const uint8_t *p = bgra + (size_t)y * ls + (size_t)x * 4;
-			const uint8_t *q = &r.rgb[i * 3];
-			diff[i] = (float)(std::abs(p[2] - q[0]) + std::abs(p[1] - q[1]) + std::abs(p[0] - q[2])) /
-				  (3.0f * 255.0f);
-		}
-	}
-
-	// 5x5 box blur (separable) to suppress camera noise.
-	const int R = 2;
-	const float norm = 1.0f / (2 * R + 1);
-	for (int y = 0; y < h; y++)
-		for (int x = 0; x < w; x++) {
-			float s = 0.0f;
-			for (int k = -R; k <= R; k++)
-				s += diff[(size_t)y * w + std::clamp(x + k, 0, w - 1)];
-			tmp[(size_t)y * w + x] = s * norm;
-		}
-	for (int y = 0; y < h; y++)
-		for (int x = 0; x < w; x++) {
-			float s = 0.0f;
-			for (int k = -R; k <= R; k++)
-				s += tmp[(size_t)std::clamp(y + k, 0, h - 1) * w + x];
-			diff[(size_t)y * w + x] = smoothstepf(sens, sens * 1.5f + 0.02f, s * norm);
-		}
-}
+};
 
 static void worker_loop(bgr_filter *f)
 {
 	std::unique_ptr<Segmenter> seg;
 	int loaded_for = -1;
-	std::vector<uint8_t> frame;
+	std::vector<uint8_t> frame, prev;
 	std::vector<float> prob, smooth, diff, tmp;
+	std::vector<float> ref_diff;
+	std::vector<float> person;
+	mask_cleaner cleaner;
+	bool publish_ref = true;
+	timing stats;
 	reference ref;
 	load_reference(f->ref_path, ref);
 	if (ref.w)
@@ -226,19 +218,21 @@ static void worker_loop(bgr_filter *f)
 			seg = load_segmenter(want / 2, want % 2 == DEVICE_GPU);
 			loaded_for = want;
 			smooth.clear();
+			publish_ref = true;
+			stats = timing();
 			f->in_w = seg ? seg->inputWidth() : 0;
 			f->in_h = seg ? seg->inputHeight() : 0;
 			if (!seg) {
 				lk.lock();
-				f->mask.clear();
-				f->mask_w = f->mask_h = 0;
-				f->mask_dirty = true;
+				f->mask = image_update();
+				f->mask.dirty = true;
 			}
 			continue;
 		}
 
 		frame.swap(f->frame);
-		const uint32_t fw = f->frame_w, fh = f->frame_h, ls = f->frame_linesize;
+		const uint32_t fw = f->frame_w, fh = f->frame_h;
+		const uint64_t ts = f->frame_ts;
 		f->has_frame = false;
 		const bool capture = f->capture_next;
 		const bool clear = f->clear_ref;
@@ -247,48 +241,72 @@ static void worker_loop(bgr_filter *f)
 
 		if (clear) {
 			ref = reference();
+			publish_ref = true;
 			os_unlink(f->ref_path.c_str());
 			blog(LOG_INFO, "[ai-bgremoval] background capture cleared");
 		}
 		if (!seg || (int)fw != seg->inputWidth() || (int)fh != seg->inputHeight())
 			continue;
 		if (capture) {
-			capture_reference(frame.data(), ls, fw, fh, ref);
+			ref.bgra = frame;
+			ref.w = fw;
+			ref.h = fh;
+			publish_ref = true;
 			save_reference(f->ref_path, ref);
 			blog(LOG_INFO, "[ai-bgremoval] background captured (%ux%u)", fw, fh);
 		}
 
+		const size_t n = (size_t)fw * fh;
+		const uint64_t start = os_gettime_ns();
 		try {
-			seg->run(frame.data(), ls, prob);
+			seg->run(frame.data(), fw * 4, prob);
+			if (prob.size() != n)
+				throw std::runtime_error("mask size differs from input size");
 		} catch (const std::exception &e) {
 			blog(LOG_WARNING, "[ai-bgremoval] inference failed: %s", e.what());
 			continue;
 		}
+		const uint64_t inferred = os_gettime_ns();
 
-		if (ref.w == fw && ref.h == fh && prob.size() == (size_t)fw * fh) {
-			object_mask(frame.data(), ls, ref, f->object_sens.load(), diff, tmp);
-			for (size_t i = 0; i < prob.size(); i++)
-				prob[i] = std::max(prob[i], diff[i]);
+		const bool use_ref = ref.w == fw && ref.h == fh;
+		if (use_ref) {
+			// Pixels that differ from the empty background are foreground:
+			// this keeps the chair (or anything else that wasn't there).
+			const float sens = f->object_sens.load();
+			color_difference(frame.data(), ref.bgra.data(), (int)fw, (int)fh, ref_diff, tmp);
+			person = prob;
+			for (size_t i = 0; i < n; i++) {
+				ref_diff[i] *= dark_gain(&ref.bgra[i * 4]);
+				prob[i] = std::max(prob[i], smoothstepf(sens, sens * 1.5f + 0.02f, ref_diff[i]));
+			}
+			cleaner.run(prob, person, ref_diff, sens, (int)fw, (int)fh);
 		}
 
-		// Exponential moving average reduces edge flicker between frames.
-		const float a = f->smoothing.load();
-		if (smooth.size() != prob.size()) {
+		if (smooth.size() != n) {
 			smooth = prob;
 		} else {
-			for (size_t i = 0; i < prob.size(); i++)
-				smooth[i] = a * smooth[i] + (1.0f - a) * prob[i];
+			color_difference(frame.data(), prev.data(), (int)fw, (int)fh, diff, tmp);
+			smooth_mask(smooth, prob, diff, f->smoothing.load());
 		}
+		prev = frame;
 
-		std::vector<uint8_t> out(smooth.size());
-		for (size_t i = 0; i < smooth.size(); i++)
-			out[i] = (uint8_t)std::lround(std::clamp(smooth[i], 0.0f, 1.0f) * 255.0f);
+		for (size_t i = 0; i < n; i++)
+			frame[i * 4 + 3] = (uint8_t)std::lround(std::clamp(smooth[i], 0.0f, 1.0f) * 255.0f);
 
 		lk.lock();
-		f->mask.swap(out);
-		f->mask_w = (uint32_t)seg->maskWidth();
-		f->mask_h = (uint32_t)seg->maskHeight();
-		f->mask_dirty = true;
+		f->mask.bgra.swap(frame);
+		f->mask.w = fw;
+		f->mask.h = fh;
+		f->mask.dirty = true;
+		if (publish_ref) {
+			f->background.bgra = use_ref ? ref.bgra : std::vector<uint8_t>();
+			f->background.w = use_ref ? fw : 0;
+			f->background.h = use_ref ? fh : 0;
+			f->background.dirty = true;
+			publish_ref = false;
+		}
+		lk.unlock();
+		stats.add(inferred - start, os_gettime_ns() - ts);
 	}
 }
 
@@ -304,6 +322,8 @@ static void bgr_update(void *data, obs_data_t *settings)
 	f->feather = std::max((float)obs_data_get_double(settings, S_FEATHER), 0.001f);
 	f->smoothing = (float)obs_data_get_double(settings, S_SMOOTHING);
 	f->object_sens = (float)obs_data_get_double(settings, S_OBJECT_SENS);
+	f->instant = obs_data_get_bool(settings, S_INSTANT);
+	f->refine = obs_data_get_bool(settings, S_REFINE);
 	f->capture_delay = (int)obs_data_get_int(settings, S_CAPTURE_DELAY);
 	{
 		std::lock_guard<std::mutex> lk(f->mtx);
@@ -335,6 +355,11 @@ static void *bgr_create(obs_data_t *settings, obs_source_t *source)
 	if (f->effect) {
 		f->p_image = gs_effect_get_param_by_name(f->effect, "image");
 		f->p_mask = gs_effect_get_param_by_name(f->effect, "mask");
+		f->p_background = gs_effect_get_param_by_name(f->effect, "background");
+		f->p_texel = gs_effect_get_param_by_name(f->effect, "texel");
+		f->p_object_sens = gs_effect_get_param_by_name(f->effect, "object_sens");
+		f->p_has_background = gs_effect_get_param_by_name(f->effect, "has_background");
+		f->p_refine = gs_effect_get_param_by_name(f->effect, "refine");
 		f->p_threshold = gs_effect_get_param_by_name(f->effect, "threshold");
 		f->p_feather = gs_effect_get_param_by_name(f->effect, "feather");
 	}
@@ -363,36 +388,52 @@ static void bgr_destroy(void *data)
 	gs_effect_destroy(f->effect);
 	gs_texrender_destroy(f->full);
 	gs_texrender_destroy(f->small);
+	gs_texrender_destroy(f->combined);
 	gs_stagesurface_destroy(f->stage);
 	gs_texture_destroy(f->mask_tex);
+	gs_texture_destroy(f->background_tex);
 	obs_leave_graphics();
 	delete f;
 }
 
-static void bgr_tick(void *data, float)
+// Returns true while the countdown runs. It only advances while the filter is
+// being drawn: if it was disabled or hidden, the countdown starts over, so the
+// capture never happens by surprise the moment it's shown again.
+static bool capture_countdown(bgr_filter *f)
 {
-	auto *f = static_cast<bgr_filter *>(data);
-	const uint64_t deadline = f->capture_deadline.load();
-	if (deadline && os_gettime_ns() >= deadline) {
-		f->capture_deadline = 0;
-		std::lock_guard<std::mutex> lk(f->mtx);
-		f->capture_next = true;
+	const uint64_t now = os_gettime_ns();
+	const bool was_hidden = now - f->last_render > 1000000000ULL;
+	f->last_render = now;
+
+	uint64_t start = f->capture_start.load();
+	if (!start)
+		return false;
+	if (was_hidden) {
+		f->capture_start.compare_exchange_strong(start, now);
+		return true;
 	}
+	if (now < start + (uint64_t)f->capture_delay.load() * 1000000000ULL)
+		return true;
+	std::lock_guard<std::mutex> lk(f->mtx);
+	if (f->capture_start.compare_exchange_strong(start, 0)) // not cancelled meanwhile
+		f->capture_next = true;
+	return true;
 }
 
 static bool on_capture(obs_properties_t *, obs_property_t *, void *data)
 {
 	auto *f = static_cast<bgr_filter *>(data);
-	f->capture_deadline = os_gettime_ns() + (uint64_t)f->capture_delay * 1000000000ULL;
-	blog(LOG_INFO, "[ai-bgremoval] capturing background in %d s", f->capture_delay);
+	f->capture_start = os_gettime_ns();
+	blog(LOG_INFO, "[ai-bgremoval] capturing background in %d s", f->capture_delay.load());
 	return false;
 }
 
 static bool on_clear(obs_properties_t *, obs_property_t *, void *data)
 {
 	auto *f = static_cast<bgr_filter *>(data);
-	f->capture_deadline = 0;
 	std::lock_guard<std::mutex> lk(f->mtx);
+	f->capture_start = 0;
+	f->capture_next = false;
 	f->clear_ref = true;
 	return false;
 }
@@ -410,6 +451,8 @@ static void bgr_defaults(obs_data_t *settings)
 	obs_data_set_default_double(settings, S_SMOOTHING, 0.3);
 	obs_data_set_default_int(settings, S_CAPTURE_DELAY, 5);
 	obs_data_set_default_double(settings, S_OBJECT_SENS, 0.12);
+	obs_data_set_default_bool(settings, S_INSTANT, true);
+	obs_data_set_default_bool(settings, S_REFINE, true);
 }
 
 static obs_properties_t *bgr_properties(void *data)
@@ -429,6 +472,7 @@ static obs_properties_t *bgr_properties(void *data)
 	obs_properties_add_float_slider(p, S_THRESHOLD, obs_module_text("Threshold"), 0.0, 1.0, 0.01);
 	obs_properties_add_float_slider(p, S_FEATHER, obs_module_text("Feather"), 0.0, 0.5, 0.01);
 	obs_properties_add_float_slider(p, S_SMOOTHING, obs_module_text("Smoothing"), 0.0, 0.95, 0.01);
+	obs_properties_add_bool(p, S_REFINE, obs_module_text("Refine"));
 
 	obs_properties_t *bg = obs_properties_create();
 	obs_properties_add_text(bg, "capture_help", obs_module_text("Capture.Help"), OBS_TEXT_INFO);
@@ -436,27 +480,25 @@ static obs_properties_t *bgr_properties(void *data)
 	obs_properties_add_button2(bg, "capture", obs_module_text("Capture.Button"), on_capture, data);
 	obs_properties_add_button2(bg, "clear", obs_module_text("Capture.Clear"), on_clear, data);
 	obs_properties_add_float_slider(bg, S_OBJECT_SENS, obs_module_text("Capture.Sensitivity"), 0.02, 0.5, 0.01);
+	obs_properties_add_bool(bg, S_INSTANT, obs_module_text("Capture.Instant"));
 	obs_properties_add_group(p, "objects", obs_module_text("Capture.Group"), OBS_GROUP_NORMAL, bg);
 	return p;
 }
 
-static void draw_texture(gs_effect_t *effect, gs_texture_t *tex, uint32_t w, uint32_t h)
+static void draw_texture(gs_effect_t *effect, gs_texture_t *tex, uint32_t w, uint32_t h, const char *technique = "Draw")
 {
-	while (gs_effect_loop(effect, "Draw"))
+	while (gs_effect_loop(effect, technique))
 		gs_draw_sprite(tex, 0, w, h);
 }
 
-// Downscale the frame to model input size on the GPU and queue it for the worker.
+// Downscale the frame to model input size on the GPU and hand it to the worker.
+// A frame still waiting is replaced, so the model always gets the newest one.
 static void send_frame(bgr_filter *f, gs_texture_t *tex, uint32_t w, uint32_t h)
 {
+	const uint64_t ts = os_gettime_ns();
 	const int iw = f->in_w, ih = f->in_h;
 	if (iw <= 0 || ih <= 0)
 		return;
-	{
-		std::lock_guard<std::mutex> lk(f->mtx);
-		if (f->has_frame) // worker still busy: skip this frame
-			return;
-	}
 
 	if (!f->small)
 		f->small = gs_texrender_create(GS_BGRA, GS_ZS_NONE);
@@ -484,37 +526,78 @@ static void send_frame(bgr_filter *f, gs_texture_t *tex, uint32_t w, uint32_t h)
 		return;
 	{
 		std::lock_guard<std::mutex> lk(f->mtx);
-		f->frame.assign(ptr, ptr + (size_t)linesize * (size_t)ih);
+		const size_t row = (size_t)iw * 4;
+		f->frame.resize(row * (size_t)ih);
+		for (size_t y = 0; y < (size_t)ih; y++)
+			memcpy(&f->frame[y * row], ptr + y * linesize, row);
 		f->frame_w = (uint32_t)iw;
 		f->frame_h = (uint32_t)ih;
-		f->frame_linesize = linesize;
+		f->frame_ts = ts;
 		f->has_frame = true;
 	}
 	gs_stagesurface_unmap(f->stage);
 	f->cv.notify_one();
 }
 
-static void upload_mask(bgr_filter *f)
+static void upload(gs_texture_t *&tex, image_update &img)
 {
-	std::lock_guard<std::mutex> lk(f->mtx);
-	if (!f->mask_dirty)
+	if (!img.dirty)
 		return;
-	f->mask_dirty = false;
+	img.dirty = false;
 
-	if (f->mask_tex && (f->mask_tex_w != f->mask_w || f->mask_tex_h != f->mask_h)) {
-		gs_texture_destroy(f->mask_tex);
-		f->mask_tex = nullptr;
+	if (tex && (gs_texture_get_width(tex) != img.w || gs_texture_get_height(tex) != img.h)) {
+		gs_texture_destroy(tex);
+		tex = nullptr;
 	}
-	if (f->mask_w == 0 || f->mask_h == 0)
+	if (!img.w || !img.h)
 		return;
-	if (!f->mask_tex) {
-		const uint8_t *p = f->mask.data();
-		f->mask_tex = gs_texture_create(f->mask_w, f->mask_h, GS_R8, 1, &p, GS_DYNAMIC);
-		f->mask_tex_w = f->mask_w;
-		f->mask_tex_h = f->mask_h;
+	if (!tex) {
+		const uint8_t *p = img.bgra.data();
+		tex = gs_texture_create(img.w, img.h, GS_BGRA, 1, &p, GS_DYNAMIC);
 	} else {
-		gs_texture_set_image(f->mask_tex, f->mask.data(), f->mask_w, false);
+		gs_texture_set_image(tex, img.bgra.data(), img.w * 4, false);
 	}
+}
+
+// libobs forgets every parameter when a technique ends: call before each one.
+static void set_params(bgr_filter *f, gs_texture_t *image, gs_texture_t *mask)
+{
+	gs_effect_set_texture(f->p_image, image);
+	gs_effect_set_texture(f->p_mask, mask);
+	struct vec2 texel;
+	vec2_set(&texel, 1.0f / (float)gs_texture_get_width(f->mask_tex),
+		 1.0f / (float)gs_texture_get_height(f->mask_tex));
+	gs_effect_set_vec2(f->p_texel, &texel);
+	gs_effect_set_texture(f->p_background, f->background_tex ? f->background_tex : f->mask_tex);
+	gs_effect_set_float(f->p_has_background, f->background_tex ? 1.0f : 0.0f);
+	gs_effect_set_float(f->p_object_sens, f->object_sens.load());
+	gs_effect_set_float(f->p_threshold, f->threshold);
+	gs_effect_set_float(f->p_feather, f->feather);
+	gs_effect_set_float(f->p_refine, f->refine ? 1.0f : 0.0f);
+}
+
+// Corrects the mask where the image moved since it was computed. Returns the
+// original mask when there is no captured background to compare with.
+static gs_texture_t *combine_mask(bgr_filter *f)
+{
+	gs_texture_t *current = f->small ? gs_texrender_get_texture(f->small) : nullptr;
+	if (!f->instant || !current || !f->background_tex)
+		return f->mask_tex;
+
+	const uint32_t w = gs_texture_get_width(f->mask_tex), h = gs_texture_get_height(f->mask_tex);
+	if (!f->combined)
+		f->combined = gs_texrender_create(GS_BGRA, GS_ZS_NONE);
+	gs_texrender_reset(f->combined);
+	if (!gs_texrender_begin(f->combined, w, h))
+		return f->mask_tex;
+	gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
+	gs_blend_state_push();
+	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+	set_params(f, current, f->mask_tex);
+	draw_texture(f->effect, current, w, h, "Combine");
+	gs_blend_state_pop();
+	gs_texrender_end(f->combined);
+	return gs_texrender_get_texture(f->combined);
 }
 
 static void bgr_render(void *data, gs_effect_t *)
@@ -527,6 +610,8 @@ static void bgr_render(void *data, gs_effect_t *)
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
+
+	const bool counting_down = capture_countdown(f);
 
 	if (!f->full)
 		f->full = gs_texrender_create(GS_BGRA, GS_ZS_NONE);
@@ -550,16 +635,19 @@ static void bgr_render(void *data, gs_effect_t *)
 	send_frame(f, tex, w, h);
 	gs_blend_state_pop();
 
-	upload_mask(f);
+	{
+		std::lock_guard<std::mutex> lk(f->mtx);
+		upload(f->mask_tex, f->mask);
+		upload(f->background_tex, f->background);
+	}
 
-	if (f->mask_tex) {
-		gs_effect_set_texture(f->p_image, tex);
-		gs_effect_set_texture(f->p_mask, f->mask_tex);
-		gs_effect_set_float(f->p_threshold, f->threshold);
-		gs_effect_set_float(f->p_feather, f->feather);
+	if (f->mask_tex && !counting_down) {
+		gs_texture_t *mask = combine_mask(f);
+		set_params(f, tex, mask);
 		draw_texture(f->effect, tex, w, h);
 	} else {
-		// No mask yet (model loading or failed): pass the image through.
+		// No mask yet (model loading or failed), or counting down to a capture
+		// (so the user can check the frame is empty): pass the image through.
 		gs_effect_t *def = obs_get_base_effect(OBS_EFFECT_DEFAULT);
 		gs_effect_set_texture(gs_effect_get_param_by_name(def, "image"), tex);
 		draw_texture(def, tex, w, h);
@@ -579,6 +667,5 @@ extern "C" void bgr_register_filter(void)
 	info.get_defaults = bgr_defaults;
 	info.get_properties = bgr_properties;
 	info.video_render = bgr_render;
-	info.video_tick = bgr_tick;
 	obs_register_source(&info);
 }
