@@ -1,5 +1,6 @@
 #include "segmenter.hpp"
 
+#include <cmath>
 #include <stdexcept>
 #include <utility>
 
@@ -122,11 +123,25 @@ void Segmenter::resetState()
 void Segmenter::run(const uint8_t *bgra, uint32_t linesize, std::vector<float> &mask)
 {
 	const size_t plane = (size_t)inW_ * inH_;
+
+	// The models were trained on well-lit images: show them dark rooms
+	// brightened. Changes slowly so the result doesn't flicker.
+	uint64_t sum = 0;
+	size_t count = 0;
+	for (int y = 0; y < inH_; y += 4)
+		for (int x = 0; x < inW_; x += 4, count++)
+			sum += bgra[(size_t)y * linesize + (size_t)x * 4 + 1];
+	const float mean = std::clamp((float)sum / (float)count / 255.0f, 0.01f, 0.99f);
+	gamma_ += 0.1f * (std::clamp(std::log(0.5f) / std::log(mean), 0.5f, 1.0f) - gamma_);
+	float lut[256];
+	for (int i = 0; i < 256; i++)
+		lut[i] = std::pow((float)i / 255.0f, gamma_);
+
 	for (int y = 0; y < inH_; y++) {
 		const uint8_t *row = bgra + (size_t)y * linesize;
 		for (int x = 0; x < inW_; x++) {
 			const uint8_t *p = row + (size_t)x * 4;
-			const float r = p[2] / 255.0f, g = p[1] / 255.0f, b = p[0] / 255.0f;
+			const float r = lut[p[2]], g = lut[p[1]], b = lut[p[0]];
 			const size_t i = (size_t)y * inW_ + x;
 			if (inNchw_) {
 				input_[i] = r;

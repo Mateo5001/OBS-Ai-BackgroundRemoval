@@ -22,6 +22,8 @@ video detrás en la escena.
 - **GPU vía DirectML** (AMD, NVIDIA e Intel); si falla, pasa a CPU automáticamente.
 - **Conservar objetos (silla):** captura una vez el fondo vacío y se mantiene todo lo que no estaba
   en esa captura, aunque no sea una persona.
+- **Corrección al instante:** usa esa captura para ajustar las zonas en movimiento sin retrasar la cámara.
+- **Bordes afinados:** contorno a resolución completa y sin el halo de color del fondo.
 - Ajustes de umbral, suavizado de bordes y suavizado temporal.
 
 ## Cómo funciona
@@ -39,8 +41,9 @@ La inferencia corre en un hilo aparte: si el modelo va más lento que la cámara
 |---|---|
 | `src/plugin-main.c` | Registro del módulo en OBS |
 | `src/bg-filter.cpp` | El filtro: render, hilo de inferencia, captura de fondo, ajustes |
+| `src/mask-ops.hpp` | Operaciones sobre la máscara: diferencias, suavizado, limpieza de manchas y huecos |
 | `src/segmenter.cpp` | Envoltura de ONNX Runtime; soporta RVM y modelos de una imagen |
-| `data/effects/mask_alpha.effect` | Shader que aplica la máscara |
+| `data/effects/mask_alpha.effect` | Shader que corrige el movimiento, afina los bordes y aplica la máscara |
 | `cmake/onnxruntime.cmake` | Enlaza ONNX Runtime y copia sus DLL |
 
 ## Compilar desde el código (Windows)

@@ -34,6 +34,7 @@ private:
 	std::vector<std::string> inNames_, outNames_;
 	std::vector<int64_t> inShape_;
 	std::vector<float> input_;
+	float gamma_ = 1.0f; // brightens dark frames for the model
 	int inW_ = 0, inH_ = 0, outW_ = 0, outH_ = 0;
 	bool inNchw_ = false;
 

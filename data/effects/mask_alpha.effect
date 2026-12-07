@@ -1,8 +1,17 @@
+// Two passes:
+//   Combine (mask size): brings the mask up to date with the frame on screen.
+//   Draw (full size):    refines the edge and applies the mask as alpha.
+
 uniform float4x4 ViewProj;
-uniform texture2d image;
-uniform texture2d mask;
+uniform texture2d image;      // Draw: frame being shown, full size. Combine: same, mask size
+uniform texture2d mask;       // rgb: frame the mask belongs to, a: mask
+uniform texture2d background; // captured empty background, mask size
+uniform float2 texel;         // size of one mask pixel in uv units
 uniform float threshold;
 uniform float feather;
+uniform float object_sens;
+uniform float has_background; // 1: background is valid
+uniform float refine;         // 1: refine edges
 
 sampler_state linearSampler {
 	Filter   = Linear;
@@ -23,13 +32,198 @@ VertData VSDefault(VertData v_in)
 	return v_out;
 }
 
-float4 PSMask(VertData v_in) : TARGET
+float color_diff(float3 a, float3 b)
+{
+	float3 d = abs(a - b);
+	return (d.r + d.g + d.b) / 3.0;
+}
+
+// Difference from the captured background b. Dark things on a dark background
+// differ little, so there it counts more. Same as dark_gain() in mask-ops.hpp.
+float bg_diff(float3 c, float3 b)
+{
+	return color_diff(c, b) * clamp(0.35 / ((b.r + b.g + b.b) / 3.0 + 0.03), 1.0, 3.5);
+}
+
+// How sure it is that c just shows the background b, 0..1. Brightness and hue
+// are checked separately: a soft shadow on the wall only makes it darker, while
+// skin can be as bright as the wall but has another hue.
+float is_background(float3 c, float3 b)
+{
+	float s = object_sens / 0.12; // 0.12: default sensitivity
+	float k = (dot(c, b) + 0.02) / (dot(b, b) + 0.02);
+	float3 hue = abs(c - b * k);
+	float hue_diff = (hue.r + hue.g + hue.b) / (b.r + b.g + b.b + 0.3);
+	float bright_diff = k < 1.0 ? (1.0 - k) * 0.6 : k - 1.0;
+	return (1.0 - smoothstep(0.03 * s, 0.07 * s, hue_diff)) * (1.0 - smoothstep(0.06 * s, 0.12 * s, bright_diff));
+}
+
+// The mask is always a little older than the frame on screen. Where the image
+// changed since then, the captured background tells right away whether the
+// pixel is now empty or covered. In-between colours keep the model's answer.
+// Clothes can match the wall for a moment while they move, so a pixel is only
+// emptied if something that clearly wasn't wall left and its surroundings are
+// empty too (or the contrast was strong).
+float4 PSCombine(VertData v_in) : TARGET
+{
+	float m = mask.SampleLevel(linearSampler, v_in.uv, 0.0).a;
+	float moved = 0.0;
+	float from_bg = 0.0;
+	float empty = 0.0;
+	for (int y = -1; y <= 1; y++) {
+		for (int x = -1; x <= 1; x++) {
+			float2 p = v_in.uv + float2(float(x), float(y)) * texel;
+			float3 c = image.SampleLevel(linearSampler, p, 0.0).rgb;
+			float3 was = mask.SampleLevel(linearSampler, p, 0.0).rgb;
+			float3 b = background.SampleLevel(linearSampler, p, 0.0).rgb;
+			moved += color_diff(c, was);
+			from_bg += bg_diff(c, b);
+			empty += is_background(c, b);
+		}
+	}
+	moved = smoothstep(0.04, 0.10, moved / 9.0); // MOTION_LO, MOTION_HI in mask-ops.hpp
+	from_bg = from_bg / 9.0;
+
+	empty = smoothstep(0.5, 0.9, empty / 9.0);
+	if (empty * m > 0.0) {
+		float around = 0.0;
+		float left = 0.0;
+		float outside = 0.0;
+		float here = 0.0;
+		float strong = 0.0;
+		for (int j = -2; j <= 2; j++) {
+			for (int i = -2; i <= 2; i++) {
+				float2 p = v_in.uv + float2(float(i), float(j)) * texel * 3.5;
+				float3 c = image.SampleLevel(linearSampler, p, 0.0).rgb;
+				float3 b = background.SampleLevel(linearSampler, p, 0.0).rgb;
+				float4 was = mask.SampleLevel(linearSampler, p, 0.0);
+				around += max(is_background(c, b), 1.0 - was.a);
+				float was_diff = bg_diff(was.rgb, b);
+				float l = smoothstep(0.04, 0.10, color_diff(c, was.rgb)) * smoothstep(object_sens * 0.7, object_sens * 1.3, was_diff);
+				left = max(left, l);
+				if (i == 0 && j == 0) {
+					here = l;
+					strong = smoothstep(object_sens * 1.8, object_sens * 2.5, was_diff);
+				}
+				outside = max(outside, 1.0 - was.a);
+			}
+		}
+		// Near the outline, something leaving next to the pixel is enough: that
+		// clears its blurred edge, which itself hardly differs from the wall.
+		outside = smoothstep(0.5, 0.9, outside);
+		left = max(here, left * outside);
+		empty *= left * max(strong * outside, smoothstep(0.5, 0.75, around / 25.0));
+	}
+	float covered = smoothstep(object_sens * 0.8, object_sens * 1.3, from_bg);
+	m = max(m * (1.0 - empty), moved * covered);
+	return float4(image.SampleLevel(linearSampler, v_in.uv, 0.0).rgb, m);
+}
+
+// Pixels near the edge are a mix of person and room: colour = a*F + (1-a)*B.
+// F and B are estimated from the surroundings (B from the capture if there is
+// one), which gives 'a' at full resolution and lets us remove the room's
+// colour. Returns the mix in a, the clean colour in rgb, and in 'trust' how
+// well the pixel fits that model.
+float4 refine_edge(float3 color, float2 uv, float near_edge, float wide_edge, out float trust)
+{
+	float3 fg = float3(0.0, 0.0, 0.0);
+	float3 bg = float3(0.0, 0.0, 0.0);
+	float fg_sum = 0.0001;
+	float bg_sum = 0.0001;
+	float fg_sq = 0.0;
+	float3 dir = float3(0.0, 0.0, 0.0);
+	for (int y = -3; y <= 3; y++) {
+		for (int x = -3; x <= 3; x++) {
+			float2 p = uv + float2(float(x), float(y)) * texel;
+			float4 s = mask.SampleLevel(linearSampler, p, 0.0);
+			float w = exp(-float(x * x + y * y) / 6.0);
+			float wf = s.a * s.a;
+			if (has_background > 0.5) {
+				// Ignore samples the mask includes but that show the room.
+				float3 d = s.rgb - background.SampleLevel(linearSampler, p, 0.0).rgb;
+				float d2 = dot(d, d);
+				wf *= d2 * d2 * 8.0;
+				dir += d / sqrt(d2 + 0.00001) * w * wf;
+			}
+			float wb = (1.0 - s.a) * (1.0 - s.a);
+			fg += s.rgb * w * wf;
+			fg_sum += w * wf;
+			fg_sq += dot(s.rgb, s.rgb) * w * wf;
+			bg += s.rgb * w * wb;
+			bg_sum += w * wb;
+		}
+	}
+	fg /= fg_sum;
+	bg /= bg_sum;
+	float spread = max(fg_sq / fg_sum - dot(fg, fg), 0.0);
+	trust = smoothstep(0.0005, 0.005, fg_sum);
+	if (has_background > 0.5)
+		bg = background.SampleLevel(linearSampler, uv, 0.0).rgb;
+	else
+		trust *= smoothstep(0.01, 0.1, bg_sum);
+
+	float3 d = fg - bg;
+	float len2 = max(dot(d, d), 0.0001);
+	float a = saturate(dot(color - bg, d) / len2);
+	// Not usable if person and room look alike, or the pixel is a third colour.
+	trust *= smoothstep(0.04, 0.12, len2);
+	// Nor on patterns: one average colour does not describe the person there.
+	// With a capture, hair mixed with the room still is one colour: every sample
+	// differs from the room in the same direction.
+	if (has_background > 0.5)
+		trust *= smoothstep(0.97, 0.995, length(dir) / fg_sum);
+	else
+		trust *= 1.0 - smoothstep(0.04, 0.15, spread / len2);
+	// Away from the mask's edge only strong contrast counts (gaps in the hair).
+	trust *= max(near_edge, wide_edge * smoothstep(0.1, 0.3, len2) * (1.0 - smoothstep(0.4, 0.7, length(color - bg))));
+	float3 rest = color - (bg + d * a);
+	trust *= 1.0 - smoothstep(0.08, 0.2, length(rest));
+	return float4(saturate(fg + rest * a), a);
+}
+
+float4 PSDraw(VertData v_in) : TARGET
 {
 	float4 color = image.Sample(linearSampler, v_in.uv);
-	// Low-res mask is upscaled by bilinear sampling; smoothstep softens the edge.
-	float m = mask.Sample(linearSampler, v_in.uv).r;
-	float a = smoothstep(threshold - feather, threshold + feather, m);
+	float m = mask.SampleLevel(linearSampler, v_in.uv, 0.0).a;
+	float soft = feather;
+
+	if (refine > 0.5) {
+		// Cheap test first: most of the image is nowhere near an edge.
+		float lo = m;
+		float hi = m;
+		float wide_lo = m;
+		for (int y = -1; y <= 1; y++) {
+			for (int x = -1; x <= 1; x++) {
+				float2 o = float2(float(x), float(y)) * texel;
+				float s = mask.SampleLevel(linearSampler, v_in.uv + o * 2.0, 0.0).a;
+				lo = min(lo, s);
+				hi = max(hi, s);
+				wide_lo = min(wide_lo, mask.SampleLevel(linearSampler, v_in.uv + o * 7.0, 0.0).a);
+			}
+		}
+		float near_edge = smoothstep(0.1, 0.5, hi - lo);
+		float wide_edge = has_background * smoothstep(0.1, 0.5, hi - min(lo, wide_lo));
+		if (max(near_edge, wide_edge) > 0.0) {
+			float trust;
+			float4 r = refine_edge(color.rgb, v_in.uv, near_edge, wide_edge, trust);
+			m = lerp(m, r.a, trust);
+			color.rgb = lerp(color.rgb, r.rgb, trust);
+			// 'a' is real coverage, so keep its natural softness.
+			soft = lerp(feather, max(feather, 0.45), trust);
+		}
+	}
+
+	float a = smoothstep(threshold - soft, threshold + soft, m);
 	return float4(color.rgb, color.a * a);
+}
+
+technique Combine
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSCombine(v_in);
+	}
 }
 
 technique Draw
@@ -37,6 +231,6 @@ technique Draw
 	pass
 	{
 		vertex_shader = VSDefault(v_in);
-		pixel_shader  = PSMask(v_in);
+		pixel_shader  = PSDraw(v_in);
 	}
 }
