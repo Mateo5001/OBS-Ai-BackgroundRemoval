@@ -68,9 +68,13 @@ struct bgr_filter {
 	gs_texrender_t *full = nullptr, *small = nullptr, *combined = nullptr;
 	gs_stagesurf_t *stage = nullptr;
 	gs_texture_t *mask_tex = nullptr, *background_tex = nullptr;
-	float threshold = 0.5f, feather = 0.1f;
-	bool instant = true, refine = true;
 	uint64_t last_render = 0;
+	bool frame_ready = false;           // the source was already processed this frame
+	gs_texture_t *frame_mask = nullptr; // mask for this frame, null = pass the image through
+
+	// Settings read by the render thread
+	std::atomic<float> threshold{0.5f}, feather{0.1f};
+	std::atomic<bool> instant{true}, refine{true};
 
 	// Shared with worker
 	std::string ref_path; // saved empty-background capture
@@ -80,13 +84,14 @@ struct bgr_filter {
 	std::atomic<int> in_w{0}, in_h{0};
 	std::atomic<uint64_t> capture_start{0}; // countdown start (os_gettime_ns), 0 = none
 	std::atomic<int> capture_delay{5};
-	bool capture_next = false;
-	bool clear_ref = false;
 
-	std::mutex mtx;
+	std::mutex mtx; // protects everything below
 	std::condition_variable cv;
 	bool stop = false;
 	bool has_frame = false;
+	bool capture_next = false;
+	bool clear_ref = false;
+	int failed_config = -1;     // the want_config whose model could not be loaded
 	std::vector<uint8_t> frame; // tightly packed BGRA
 	uint32_t frame_w = 0, frame_h = 0;
 	uint64_t frame_ts = 0;
@@ -128,7 +133,15 @@ static std::unique_ptr<Segmenter> load_segmenter(int model, bool gpu)
 // Empty-background capture at model input size, tightly packed BGRA.
 struct reference {
 	std::vector<uint8_t> bgra;
+	std::vector<float> gain; // dark_gain() of each pixel
 	uint32_t w = 0, h = 0;
+
+	void update_gain()
+	{
+		gain.resize((size_t)w * h);
+		for (size_t i = 0; i < gain.size(); i++)
+			gain[i] = dark_gain(&bgra[i * 4]);
+	}
 };
 
 // File format: width, height (uint32), then packed RGB.
@@ -167,6 +180,7 @@ static void load_reference(const std::string &path, reference &r)
 			for (size_t i = 0; i < n; i++)
 				for (size_t c = 0; c < 3; c++)
 					r.bgra[i * 4 + 2 - c] = rgb[i * 3 + c];
+			r.update_gain();
 		}
 	}
 	fclose(fp);
@@ -190,6 +204,9 @@ struct timing {
 	}
 };
 
+// Failed inferences in a row before giving up on the GPU.
+constexpr int MAX_GPU_FAILURES = 10;
+
 static void worker_loop(bgr_filter *f)
 {
 	std::unique_ptr<Segmenter> seg;
@@ -200,33 +217,58 @@ static void worker_loop(bgr_filter *f)
 	std::vector<float> person;
 	mask_cleaner cleaner;
 	bool publish_ref = true;
+	int failures = 0;    // inferences failed in a row
+	bool warned = false; // failure already logged for this model
 	timing stats;
 	reference ref;
 	load_reference(f->ref_path, ref);
 	if (ref.w)
 		blog(LOG_INFO, "[ai-bgremoval] using saved background %ux%u", ref.w, ref.h);
 
+	const auto use_model = [&](int config, bool gpu) {
+		seg = load_segmenter(config / 2, gpu);
+		loaded_for = config;
+		smooth.clear();
+		publish_ref = true;
+		failures = 0;
+		warned = false;
+		stats = timing();
+		f->in_w = seg ? seg->inputWidth() : 0;
+		f->in_h = seg ? seg->inputHeight() : 0;
+
+		std::lock_guard<std::mutex> lk(f->mtx);
+		f->failed_config = seg ? -1 : config;
+		if (!seg) {
+			f->capture_next = false; // don't let it fire when another model is chosen
+			f->mask = image_update();
+			f->mask.dirty = true;
+		}
+	};
+
 	for (;;) {
 		std::unique_lock<std::mutex> lk(f->mtx);
-		f->cv.wait(lk, [&] { return f->stop || f->has_frame || f->want_config.load() != loaded_for; });
+		f->cv.wait(lk, [&] {
+			return f->stop || f->clear_ref || f->has_frame || f->want_config.load() != loaded_for;
+		});
+
+		// Before anything else, even stopping: the saved file must go away
+		// also when the filter is hidden and no frames arrive.
+		if (f->clear_ref) {
+			f->clear_ref = false;
+			lk.unlock();
+			ref = reference();
+			publish_ref = true;
+			os_unlink(f->ref_path.c_str());
+			blog(LOG_INFO, "[ai-bgremoval] background capture cleared");
+			continue;
+		}
 		if (f->stop)
 			return;
 
 		const int want = f->want_config.load();
 		if (want != loaded_for) {
 			lk.unlock();
-			seg = load_segmenter(want / 2, want % 2 == DEVICE_GPU);
-			loaded_for = want;
-			smooth.clear();
-			publish_ref = true;
-			stats = timing();
-			f->in_w = seg ? seg->inputWidth() : 0;
-			f->in_h = seg ? seg->inputHeight() : 0;
-			if (!seg) {
-				lk.lock();
-				f->mask = image_update();
-				f->mask.dirty = true;
-			}
+			use_model(want, want % 2 == DEVICE_GPU);
 			continue;
 		}
 
@@ -234,23 +276,19 @@ static void worker_loop(bgr_filter *f)
 		const uint32_t fw = f->frame_w, fh = f->frame_h;
 		const uint64_t ts = f->frame_ts;
 		f->has_frame = false;
-		const bool capture = f->capture_next;
-		const bool clear = f->clear_ref;
-		f->capture_next = f->clear_ref = false;
-		lk.unlock();
-
-		if (clear) {
-			ref = reference();
-			publish_ref = true;
-			os_unlink(f->ref_path.c_str());
-			blog(LOG_INFO, "[ai-bgremoval] background capture cleared");
-		}
+		// Right after a model change the frame can still have the old size. Skip
+		// it, but keep a pending capture for the next one.
 		if (!seg || (int)fw != seg->inputWidth() || (int)fh != seg->inputHeight())
 			continue;
+		const bool capture = f->capture_next;
+		f->capture_next = false;
+		lk.unlock();
+
 		if (capture) {
 			ref.bgra = frame;
 			ref.w = fw;
 			ref.h = fh;
+			ref.update_gain();
 			publish_ref = true;
 			save_reference(f->ref_path, ref);
 			blog(LOG_INFO, "[ai-bgremoval] background captured (%ux%u)", fw, fh);
@@ -263,9 +301,16 @@ static void worker_loop(bgr_filter *f)
 			if (prob.size() != n)
 				throw std::runtime_error("mask size differs from input size");
 		} catch (const std::exception &e) {
-			blog(LOG_WARNING, "[ai-bgremoval] inference failed: %s", e.what());
+			if (!warned)
+				blog(LOG_WARNING, "[ai-bgremoval] inference failed: %s", e.what());
+			warned = true;
+			if (++failures >= MAX_GPU_FAILURES && seg->usesGpu()) {
+				blog(LOG_WARNING, "[ai-bgremoval] the GPU keeps failing, switching to CPU");
+				use_model(loaded_for, false);
+			}
 			continue;
 		}
+		failures = 0;
 		const uint64_t inferred = os_gettime_ns();
 
 		const bool use_ref = ref.w == fw && ref.h == fh;
@@ -276,7 +321,7 @@ static void worker_loop(bgr_filter *f)
 			color_difference(frame.data(), ref.bgra.data(), (int)fw, (int)fh, ref_diff, tmp);
 			person = prob;
 			for (size_t i = 0; i < n; i++) {
-				ref_diff[i] *= dark_gain(&ref.bgra[i * 4]);
+				ref_diff[i] *= ref.gain[i];
 				prob[i] = std::max(prob[i], smoothstepf(sens, sens * 1.5f + 0.02f, ref_diff[i]));
 			}
 			cleaner.run(prob, person, ref_diff, sens, (int)fw, (int)fh);
@@ -415,8 +460,12 @@ static bool capture_countdown(bgr_filter *f)
 	if (now < start + (uint64_t)f->capture_delay.load() * 1000000000ULL)
 		return true;
 	std::lock_guard<std::mutex> lk(f->mtx);
-	if (f->capture_start.compare_exchange_strong(start, 0)) // not cancelled meanwhile
-		f->capture_next = true;
+	if (f->capture_start.compare_exchange_strong(start, 0)) { // not cancelled meanwhile
+		if (f->failed_config == f->want_config.load())
+			blog(LOG_WARNING, "[ai-bgremoval] background not captured: there is no model loaded");
+		else
+			f->capture_next = true;
+	}
 	return true;
 }
 
@@ -431,10 +480,13 @@ static bool on_capture(obs_properties_t *, obs_property_t *, void *data)
 static bool on_clear(obs_properties_t *, obs_property_t *, void *data)
 {
 	auto *f = static_cast<bgr_filter *>(data);
-	std::lock_guard<std::mutex> lk(f->mtx);
-	f->capture_start = 0;
-	f->capture_next = false;
-	f->clear_ref = true;
+	{
+		std::lock_guard<std::mutex> lk(f->mtx);
+		f->capture_start = 0;
+		f->capture_next = false;
+		f->clear_ref = true;
+	}
+	f->cv.notify_one();
 	return false;
 }
 
@@ -600,6 +652,48 @@ static gs_texture_t *combine_mask(bgr_filter *f)
 	return gs_texrender_get_texture(f->combined);
 }
 
+// Renders the source, hands it to the worker and gets the newest mask ready.
+static bool process_frame(bgr_filter *f, obs_source_t *target, uint32_t w, uint32_t h)
+{
+	const bool counting_down = capture_countdown(f);
+
+	if (!f->full)
+		f->full = gs_texrender_create(GS_BGRA, GS_ZS_NONE);
+	gs_texrender_reset(f->full);
+
+	gs_blend_state_push();
+	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+	if (!gs_texrender_begin(f->full, w, h)) {
+		gs_blend_state_pop();
+		return false;
+	}
+	struct vec4 clear;
+	vec4_zero(&clear);
+	gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
+	gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
+	obs_source_video_render(target);
+	gs_texrender_end(f->full);
+
+	send_frame(f, gs_texrender_get_texture(f->full), w, h);
+	gs_blend_state_pop();
+
+	{
+		std::lock_guard<std::mutex> lk(f->mtx);
+		upload(f->mask_tex, f->mask);
+		upload(f->background_tex, f->background);
+	}
+
+	// No mask yet (model loading or failed), or counting down to a capture (so
+	// the user can check the frame is empty): pass the image through.
+	f->frame_mask = f->mask_tex && !counting_down ? combine_mask(f) : nullptr;
+	return true;
+}
+
+static void bgr_tick(void *data, float)
+{
+	static_cast<bgr_filter *>(data)->frame_ready = false;
+}
+
 static void bgr_render(void *data, gs_effect_t *)
 {
 	auto *f = static_cast<bgr_filter *>(data);
@@ -611,43 +705,22 @@ static void bgr_render(void *data, gs_effect_t *)
 		return;
 	}
 
-	const bool counting_down = capture_countdown(f);
-
-	if (!f->full)
-		f->full = gs_texrender_create(GS_BGRA, GS_ZS_NONE);
-	gs_texrender_reset(f->full);
-
-	gs_blend_state_push();
-	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-	if (!gs_texrender_begin(f->full, w, h)) {
-		gs_blend_state_pop();
-		obs_source_skip_video_filter(f->source);
-		return;
-	}
-	struct vec4 clear;
-	vec4_zero(&clear);
-	gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
-	gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
-	obs_source_video_render(target);
-	gs_texrender_end(f->full);
-
-	gs_texture_t *tex = gs_texrender_get_texture(f->full);
-	send_frame(f, tex, w, h);
-	gs_blend_state_pop();
-
-	{
-		std::lock_guard<std::mutex> lk(f->mtx);
-		upload(f->mask_tex, f->mask);
-		upload(f->background_tex, f->background);
+	// OBS draws the filter once per view the source is in (preview, program,
+	// projectors...): process each frame only the first time.
+	gs_texture_t *tex = f->frame_ready ? gs_texrender_get_texture(f->full) : nullptr;
+	if (!tex || gs_texture_get_width(tex) != w || gs_texture_get_height(tex) != h) {
+		f->frame_ready = process_frame(f, target, w, h);
+		if (!f->frame_ready) {
+			obs_source_skip_video_filter(f->source);
+			return;
+		}
+		tex = gs_texrender_get_texture(f->full);
 	}
 
-	if (f->mask_tex && !counting_down) {
-		gs_texture_t *mask = combine_mask(f);
-		set_params(f, tex, mask);
+	if (f->frame_mask) {
+		set_params(f, tex, f->frame_mask);
 		draw_texture(f->effect, tex, w, h);
 	} else {
-		// No mask yet (model loading or failed), or counting down to a capture
-		// (so the user can check the frame is empty): pass the image through.
 		gs_effect_t *def = obs_get_base_effect(OBS_EFFECT_DEFAULT);
 		gs_effect_set_texture(gs_effect_get_param_by_name(def, "image"), tex);
 		draw_texture(def, tex, w, h);
@@ -666,6 +739,7 @@ extern "C" void bgr_register_filter(void)
 	info.update = bgr_update;
 	info.get_defaults = bgr_defaults;
 	info.get_properties = bgr_properties;
+	info.video_tick = bgr_tick;
 	info.video_render = bgr_render;
 	obs_register_source(&info);
 }

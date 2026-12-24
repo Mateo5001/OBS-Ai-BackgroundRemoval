@@ -1,5 +1,6 @@
 #include "segmenter.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <utility>
@@ -56,7 +57,7 @@ static int dimOr(int64_t d, int fallback)
 	return d > 0 ? (int)d : fallback;
 }
 
-Segmenter::Segmenter(const std::string &path, bool useGpu)
+Segmenter::Segmenter(const std::string &path, bool useGpu) : gpu_(useGpu)
 {
 	Ort::SessionOptions opts;
 	opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
@@ -192,26 +193,26 @@ void Segmenter::readMask(const Ort::Value &out, std::vector<float> &mask)
 {
 	// Accept [1,H,W,C], [1,C,H,W] or [1,H,W]; person = last channel.
 	auto shape = out.GetTensorTypeAndShapeInfo().GetShape();
-	int c = 1;
+	int c = 1, outW = 0, outH = 0;
 	bool nchw = false;
 	if (shape.size() == 4 && shape[3] <= 2) {
-		outH_ = (int)shape[1];
-		outW_ = (int)shape[2];
+		outH = (int)shape[1];
+		outW = (int)shape[2];
 		c = (int)shape[3];
 	} else if (shape.size() == 4) {
 		nchw = true;
 		c = (int)shape[1];
-		outH_ = (int)shape[2];
-		outW_ = (int)shape[3];
+		outH = (int)shape[2];
+		outW = (int)shape[3];
 	} else if (shape.size() == 3) {
-		outH_ = (int)shape[1];
-		outW_ = (int)shape[2];
+		outH = (int)shape[1];
+		outW = (int)shape[2];
 	} else {
 		throw std::runtime_error("unexpected model output shape");
 	}
 
 	const float *o = out.GetTensorData<float>();
-	const size_t n = (size_t)outW_ * outH_;
+	const size_t n = (size_t)outW * outH;
 	const size_t ch = (size_t)c - 1;
 	mask.resize(n);
 	for (size_t i = 0; i < n; i++)

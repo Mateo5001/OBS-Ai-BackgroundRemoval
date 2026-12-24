@@ -18,12 +18,10 @@ public:
 
 	int inputWidth() const { return inW_; }
 	int inputHeight() const { return inH_; }
-	int maskWidth() const { return outW_; }
-	int maskHeight() const { return outH_; }
-	bool isRvm() const { return rvm_; }
+	bool usesGpu() const { return gpu_; }
 
 	// bgra: inputWidth x inputHeight pixels, BGRA8.
-	// mask receives maskWidth*maskHeight person probabilities (~0..1).
+	// mask receives one value per output pixel: person probabilities (~0..1).
 	void run(const uint8_t *bgra, uint32_t linesize, std::vector<float> &mask);
 
 private:
@@ -35,7 +33,8 @@ private:
 	std::vector<int64_t> inShape_;
 	std::vector<float> input_;
 	float gamma_ = 1.0f; // brightens dark frames for the model
-	int inW_ = 0, inH_ = 0, outW_ = 0, outH_ = 0;
+	int inW_ = 0, inH_ = 0;
+	bool gpu_ = false;
 	bool inNchw_ = false;
 
 	// RVM only
