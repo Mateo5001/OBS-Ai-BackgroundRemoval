@@ -198,7 +198,15 @@ float4 PSDraw(VertData v_in) : TARGET
 				float s = mask.SampleLevel(linearSampler, v_in.uv + o * 2.0, 0.0).a;
 				lo = min(lo, s);
 				hi = max(hi, s);
-				wide_lo = min(wide_lo, mask.SampleLevel(linearSampler, v_in.uv + o * 7.0, 0.0).a);
+			}
+		}
+		// Only used with a captured background.
+		if (has_background > 0.5) {
+			for (int j = -1; j <= 1; j++) {
+				for (int i = -1; i <= 1; i++) {
+					float2 o = float2(float(i), float(j)) * texel;
+					wide_lo = min(wide_lo, mask.SampleLevel(linearSampler, v_in.uv + o * 7.0, 0.0).a);
+				}
 			}
 		}
 		float near_edge = smoothstep(0.1, 0.5, hi - lo);
